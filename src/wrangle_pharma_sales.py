@@ -51,7 +51,6 @@ import sys  # gives access to stdout and to sys.exit()
 from datetime import datetime  # used for the date in the log file name
 from pathlib import Path  # builds file paths that work on any operating system
 
-import numpy as np  # np.nan for missing values, np.where / np.select for rules
 import pandas as pd  # DataFrames for all the wrangling
 from sqlalchemy import Engine, create_engine  # database connection
 
@@ -63,12 +62,6 @@ from sqlalchemy import Engine, create_engine  # database connection
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 # Location of the settings file, built from the project root
 CONFIG_FILE = PROJECT_ROOT / "config" / "settings.ini"
-
-
-# Columns of quarantine_rejected_orders (quarantine_id and quarantined_at are filled by the database)
-QUARANTINE_COLUMNS = [
-    "raw_order_id", "raw_hcp_id", "raw_drug_code", "raw_vials_qty", "rejection_reason",
-]
 
 
 # =====================================================================
@@ -179,232 +172,23 @@ def read_input_files(incoming_dir: Path) -> tuple[pd.DataFrame, pd.DataFrame, pd
 
 
 # =====================================================================
-# PART B : Standardises the text in every column of a DataFrame:
-#          trim spaces, UPPERCASE the chosen columns, blank -> NaN
-# =====================================================================
-def standardize_text_columns(df: pd.DataFrame, upper_columns: list[str]) -> pd.DataFrame:
-    """Return a cleaned copy of df."""
-    df = df.copy()  # never change the caller's DataFrame
-    for column in df.columns:
-        cleaned = df[column].astype("string").str.strip()  # remove leading/trailing spaces
-        if column in upper_columns:  # identifiers and categories become UPPERCASE
-            cleaned = cleaned.str.upper()
-        df[column] = cleaned.replace("", np.nan)  # empty or whitespace-only text -> missing value
-    return df
-
-
-# =====================================================================
-# PART B : Removes duplicate rows for a key column, keeping the LAST
-#          occurrence (the latest entry wins), and logs how many were removed
-# =====================================================================
-def drop_duplicate_keys(df: pd.DataFrame, key: str, label: str) -> pd.DataFrame:
-    """Keep only the last row for each value of key."""
-    before = len(df)  # row count before
-    df = df.drop_duplicates(subset=[key], keep="last")  # later rows replace earlier ones
-    logging.info("%s: %d duplicate row(s) removed on %s (kept last)", label, before - len(df), key)
-    return df
-
-
-# =====================================================================
-# PART B : Standardises the pricing master and gives its columns proper
-#          types (price -> number, cold-chain flag -> True/False)
-# =====================================================================
-def prepare_pricing_master(pricing_raw: pd.DataFrame) -> pd.DataFrame:
-    """Return a clean pricing catalogue with one row per drug_code."""
-    pricing = standardize_text_columns(pricing_raw, upper_columns=["drug_code"])
-    pricing["wac_unit_price"] = pd.to_numeric(pricing["wac_unit_price"]).astype(float)  # text -> number
-    # "True"/"False" text -> real boolean (anything that is not TRUE becomes False)
-    pricing["requires_cold_chain"] = (
-        pricing["requires_cold_chain"].str.upper().eq("TRUE").fillna(False).astype(bool)
-    )
-    # one price row per drug, so joining later can never multiply order rows
-    return drop_duplicate_keys(pricing, "drug_code", "drug_pricing_master")
-
-
-# =====================================================================
-# PART B : Quarantine gate. Applies the 3 rules IN ORDER to every order
-#          (the first rule that fails gives the rejection reason).
-#          Returns (valid_orders, quarantined_orders).
-# =====================================================================
-def quarantine_invalid_orders(
-    erp: pd.DataFrame, pricing: pd.DataFrame
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Split the ERP orders into valid orders and quarantined orders."""
-    # vials_qty text -> number; text that is not a number becomes NaN (and is rejected by rule 2)
-    quantity = pd.to_numeric(erp["vials_qty"], errors="coerce")
-    known_drugs = set(pricing["drug_code"])  # every drug code in the master catalogue
-
-    # One yes/no test per rule, in the order the rules must be checked
-    conditions = [
-        erp["hcp_id"].isna().to_numpy(),  # Rule 1: missing HCP ID
-        (quantity.isna() | (quantity <= 0)).to_numpy(),  # Rule 2: null or non-positive quantity
-        (~erp["drug_code"].isin(known_drugs)).to_numpy(),  # Rule 3: drug code unknown or missing
-    ]
-    reasons = [
-        "Missing mandatory HCP ID",
-        "Invalid non-positive vial quantity",
-        "Unknown or missing drug code",
-    ]
-    # np.select picks the FIRST rule that is true for each row; "" means the row is valid
-    rejection_reason = np.select(conditions, reasons, default="")
-    is_rejected = rejection_reason != ""  # True for quarantined rows
-
-    # Quarantined rows, mapped to the quarantine table's columns
-    rejected = erp.loc[is_rejected]
-    quarantine = pd.DataFrame(
-        {
-            "raw_order_id": rejected["order_id"],
-            "raw_hcp_id": rejected["hcp_id"],
-            "raw_drug_code": rejected["drug_code"],
-            "raw_vials_qty": rejected["vials_qty"],
-            "rejection_reason": rejection_reason[is_rejected],
-        }
-    ).reset_index(drop=True)
-
-    # Valid rows continue through the pipeline
-    valid = erp.loc[~is_rejected].reset_index(drop=True)
-
-    # Log every quarantined order so the reason is traceable
-    for row in quarantine.itertuples():
-        logging.warning("Quarantined %s: %s", row.raw_order_id, row.rejection_reason)
-    logging.info("Quarantine gate: %d valid order(s), %d quarantined", len(valid), len(quarantine))
-    return valid, quarantine[QUARANTINE_COLUMNS]
-
-
-# =====================================================================
-# PART C : Converts dates written in mixed formats (2026-12-01 and
-#          03/12/2026) into proper calendar dates.
-#          NOTE: dayfirst=True on ISO dates would flip month and day
-#          (2026-12-01 -> 12 January), so ISO dates are parsed separately.
-# =====================================================================
-def parse_mixed_dates(raw_dates: pd.Series) -> pd.Series:
-    """Return a Series of datetime.date values."""
-    text_dates = raw_dates.astype("string").str.strip()  # make sure we are working with clean text
-    is_iso = text_dates.str.match(r"^\d{4}-\d{2}-\d{2}$", na=False)  # True for YYYY-MM-DD values
-    iso_dates = pd.to_datetime(text_dates[is_iso], format="ISO8601")  # year-first, no flipping
-    # remaining formats (DD/MM/YYYY): format='mixed' with dayfirst=True as the handout asks
-    other_dates = pd.to_datetime(text_dates[~is_iso], format="mixed", dayfirst=True)
-    # join both parts, restore the original row order and keep only the calendar date
-    return pd.concat([iso_dates, other_dates]).sort_index().dt.date
-
-
-# =====================================================================
-# PART C : Relational merge. LEFT JOINs attach pricing details and field
-#          adjustments to each valid ERP order. A LEFT JOIN starts from the
-#          ERP orders, so orphan adjustments (orders that do not exist) are
-#          dropped cleanly without creating empty ERP rows.
-# =====================================================================
-def merge_sources(
-    valid: pd.DataFrame, pricing: pd.DataFrame, adjustments: pd.DataFrame
-) -> pd.DataFrame:
-    """Return the valid orders enriched with pricing and adjustment columns."""
-    # Join 1: pricing details by drug_code (many orders -> one price row)
-    orders = valid.merge(
-        pricing[["drug_code", "brand_name", "therapeutic_area", "wac_unit_price", "requires_cold_chain"]],
-        on="drug_code",
-        how="left",
-        validate="many_to_one",  # raises an error if the join would duplicate orders
-    )
-    # Join 2: field adjustments by order_id (one order -> at most one adjustment row)
-    orders = orders.merge(
-        adjustments[["order_id", "override_rebate_pct", "override_status", "sales_rep_notes"]],
-        on="order_id",
-        how="left",
-        validate="one_to_one",
-    )
-    # Report adjustments that match no valid order (they are dropped by the LEFT JOIN)
-    orphans = sorted(set(adjustments["order_id"]) - set(valid["order_id"]))
-    logging.info("Orphan field adjustment(s) dropped: %d %s", len(orphans), orphans)
-    return orders
-
-
-# =====================================================================
-# PART C : Works out the effective order status (field override wins over
-#          the ERP status) and removes CANCELLED orders from billing
-# =====================================================================
-def resolve_status_and_filter(orders: pd.DataFrame) -> pd.DataFrame:
-    """Add order_status and drop cancelled orders."""
-    # use override_status when present, otherwise the ERP status
-    orders["order_status"] = orders["override_status"].fillna(orders["erp_status"])
-    is_cancelled = orders["order_status"] == "CANCELLED"  # True for orders to exclude
-    logging.info("Cancelled order(s) excluded from billing: %d", int(is_cancelled.sum()))
-    return orders.loc[~is_cancelled].copy()
-
-
-# =====================================================================
-# PART C : Works out the rebate to apply: the field override if present,
-#          otherwise the ERP rebate, otherwise 0.0 - then caps it at the
-#          maximum allowed by the contract (max_allowed_rebate_pct)
-# =====================================================================
-def resolve_rebate(orders: pd.DataFrame, max_allowed_rebate_pct: float) -> pd.DataFrame:
-    """Add applied_rebate_pct."""
-    override = pd.to_numeric(orders["override_rebate_pct"])  # field override (text -> number)
-    erp_rebate = pd.to_numeric(orders["erp_rebate_pct"])  # ERP rebate (text -> number)
-    base_rebate = override.fillna(erp_rebate).fillna(0.0)  # override, else ERP, else 0.0
-    clamped = int((base_rebate > max_allowed_rebate_pct).sum())  # how many exceed the ceiling
-    # applied = min(base_rebate, ceiling)
-    orders["applied_rebate_pct"] = base_rebate.clip(upper=max_allowed_rebate_pct).astype(float)
-    logging.info("Rebate(s) capped at %.1f%%: %d", max_allowed_rebate_pct, clamped)
-    return orders
-
-
-# =====================================================================
-# PART C : Runs the join, status, date and rebate steps in order and
-#          returns the billable orders (revenue columns come next)
-# =====================================================================
-def transform_orders(
-    valid: pd.DataFrame,
-    pricing: pd.DataFrame,
-    adjustments: pd.DataFrame,
-    rules: dict[str, float],
-) -> pd.DataFrame:
-    """Return the billable orders with status, date and rebate resolved."""
-    orders = merge_sources(valid, pricing, adjustments)  # 1. LEFT JOINs
-    orders = resolve_status_and_filter(orders)  # 2. effective status, drop CANCELLED
-    orders["order_date"] = parse_mixed_dates(orders["order_date"])  # 3. harmonise dates
-    orders["vials_qty"] = pd.to_numeric(orders["vials_qty"]).astype(int)  # quantity text -> whole number
-    orders = resolve_rebate(orders, rules["max_allowed_rebate_pct"])  # 4. rebate + cap
-    logging.info("Billable order(s) after field overrides: %d", len(orders))
-    return orders.reset_index(drop=True)
-
-
-# =====================================================================
-# PIPELINE : Runs the pipeline up to the field-override logic using an
-#            engine that is already connected
+# PIPELINE : Runs the schema and input-reading steps using an engine
+#            that is already connected
 # =====================================================================
 def run_pipeline(engine: Engine, config: configparser.ConfigParser) -> None:
-    """Run the pipeline from schema creation to the resolved rebate."""
+    """Run the first part of the pipeline: configuration, schema and input files."""
     rules = load_business_rules(config)  # business thresholds as numbers
+    logging.info("Business rules loaded: %s", rules)
 
     # PART A : make sure the three target tables exist
     logging.info("step_2: Creating target tables started")
     init_schema(engine, PROJECT_ROOT / config["paths"]["sql_init_file"])
     logging.info("step_2: Target tables ready - completed successfully.")
 
-    # PART B : read, standardise, deduplicate and quarantine
+    # PART B : read the three input files
     logging.info("step_3: Reading input files started")
-    erp_raw, adjustments_raw, pricing_raw = read_input_files(PROJECT_ROOT / config["paths"]["incoming_dir"])
+    read_input_files(PROJECT_ROOT / config["paths"]["incoming_dir"])
     logging.info("step_3: Reading input files completed successfully.")
-
-    logging.info("step_4: Standardisation and deduplication started")
-    erp = standardize_text_columns(
-        erp_raw, ["order_id", "hcp_id", "hcp_name", "drug_code", "territory", "erp_status"]
-    )
-    adjustments = standardize_text_columns(adjustments_raw, ["order_id", "override_status"])
-    pricing = prepare_pricing_master(pricing_raw)
-    erp = drop_duplicate_keys(erp, "order_id", "erp_pharmacy_orders")  # 9 raw lines -> 8 orders
-    adjustments = adjustments.dropna(subset=["order_id"])  # an adjustment without an order_id cannot be matched
-    adjustments = drop_duplicate_keys(adjustments, "order_id", "field_sales_adjustments")
-    logging.info("step_4: Standardisation and deduplication completed successfully.")
-
-    logging.info("step_5: Quarantine gate started")
-    valid, quarantine = quarantine_invalid_orders(erp, pricing)
-    logging.info("step_5: Quarantine gate completed successfully.")
-
-    # PART C : joins, effective status, dates and rebate (field override logic)
-    logging.info("step_6: Field override logic started")
-    transform_orders(valid, pricing, adjustments, rules)
-    logging.info("step_6: Field override logic completed successfully.")
 
 
 # =====================================================================
