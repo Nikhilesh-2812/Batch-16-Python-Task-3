@@ -53,7 +53,7 @@ from pathlib import Path  # builds file paths that work on any operating system
 
 import numpy as np  # np.nan for missing values, np.where / np.select for rules
 import pandas as pd  # DataFrames for all the wrangling
-from sqlalchemy import Engine, create_engine  # database connection
+from sqlalchemy import Engine, create_engine, text  # database connection and SQL
 
 
 # =====================================================================
@@ -64,10 +64,23 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 # Location of the settings file, built from the project root
 CONFIG_FILE = PROJECT_ROOT / "config" / "settings.ini"
 
+# Columns of wrangled_specialty_sales, in table order (processed_at is filled by the database)
+SALES_COLUMNS = [
+    "order_id", "hcp_id", "hcp_name", "territory", "drug_code", "brand_name",
+    "therapeutic_area", "requires_cold_chain", "vials_qty", "wac_unit_price",
+    "applied_rebate_pct", "gross_amount", "rebate_amount", "cold_chain_fee",
+    "final_net_revenue", "order_date", "order_status", "revenue_tier",
+]
 
 # Columns of quarantine_rejected_orders (quarantine_id and quarantined_at are filled by the database)
 QUARANTINE_COLUMNS = [
     "raw_order_id", "raw_hcp_id", "raw_drug_code", "raw_vials_qty", "rejection_reason",
+]
+
+# Columns of territory_performance_summary (updated_at is filled by the database)
+SUMMARY_COLUMNS = [
+    "territory", "total_valid_orders", "delivered_orders", "total_vials_sold",
+    "cold_chain_vials", "total_net_revenue", "avg_order_revenue",
 ]
 
 
@@ -349,8 +362,42 @@ def resolve_rebate(orders: pd.DataFrame, max_allowed_rebate_pct: float) -> pd.Da
 
 
 # =====================================================================
-# PART C : Runs the join, status, date and rebate steps in order and
-#          returns the billable orders (revenue columns come next)
+# PART C : Vectorised revenue calculations (whole columns at once, no loops)
+#          gross -> rebate -> cold-chain fee -> final net revenue -> tier
+# =====================================================================
+def compute_revenue(orders: pd.DataFrame, rules: dict[str, float]) -> pd.DataFrame:
+    """Add gross_amount, rebate_amount, cold_chain_fee, final_net_revenue, revenue_tier."""
+    # Gross revenue = vials x list price
+    orders["gross_amount"] = (orders["vials_qty"] * orders["wac_unit_price"]).round(2)
+    # Rebate deduction = gross x rebate% / 100
+    orders["rebate_amount"] = (
+        orders["gross_amount"] * orders["applied_rebate_pct"] / 100.0
+    ).round(2)
+    # Cold-chain fee = surcharge per vial, only for drugs that need cold chain
+    orders["cold_chain_fee"] = np.where(
+        orders["requires_cold_chain"],
+        (orders["vials_qty"] * rules["cold_chain_surcharge_per_vial"]).round(2),
+        0.00,
+    )
+    # Net revenue = gross - rebate + cold-chain fee
+    orders["final_net_revenue"] = (
+        orders["gross_amount"] - orders["rebate_amount"] + orders["cold_chain_fee"]
+    ).round(2)
+    # Revenue tier: PLATINUM >= platinum threshold, GOLD >= gold threshold, else STANDARD
+    orders["revenue_tier"] = np.select(
+        [
+            orders["final_net_revenue"] >= rules["platinum_order_threshold"],
+            orders["final_net_revenue"] >= rules["gold_order_threshold"],
+        ],
+        ["PLATINUM", "GOLD"],
+        default="STANDARD",
+    )
+    return orders
+
+
+# =====================================================================
+# PART C : Runs all the enrichment and business-rule steps in order and
+#          returns the final billable orders
 # =====================================================================
 def transform_orders(
     valid: pd.DataFrame,
@@ -358,22 +405,82 @@ def transform_orders(
     adjustments: pd.DataFrame,
     rules: dict[str, float],
 ) -> pd.DataFrame:
-    """Return the billable orders with status, date and rebate resolved."""
+    """Return the billable orders in the layout of wrangled_specialty_sales."""
     orders = merge_sources(valid, pricing, adjustments)  # 1. LEFT JOINs
     orders = resolve_status_and_filter(orders)  # 2. effective status, drop CANCELLED
     orders["order_date"] = parse_mixed_dates(orders["order_date"])  # 3. harmonise dates
     orders["vials_qty"] = pd.to_numeric(orders["vials_qty"]).astype(int)  # quantity text -> whole number
     orders = resolve_rebate(orders, rules["max_allowed_rebate_pct"])  # 4. rebate + cap
-    logging.info("Billable order(s) after field overrides: %d", len(orders))
-    return orders.reset_index(drop=True)
+    orders = compute_revenue(orders, rules)  # 5. revenue columns and tier
+    orders["requires_cold_chain"] = orders["requires_cold_chain"].astype(bool)  # plain True/False
+    sales = orders[SALES_COLUMNS].reset_index(drop=True)  # keep only the table's columns, in order
+    logging.info("Billable order(s) after transformation: %d", len(sales))
+    return sales
 
 
 # =====================================================================
-# PIPELINE : Runs the pipeline up to the field-override logic using an
-#            engine that is already connected
+# PART D : Territory rollup. Groups the billable orders by territory and
+#          calculates the performance metrics for each territory
+# =====================================================================
+def build_territory_summary(sales: pd.DataFrame) -> pd.DataFrame:
+    """Return one summary row per territory."""
+    # helper columns so that every metric becomes a simple sum or count
+    work = sales.assign(
+        is_delivered=(sales["order_status"] == "DELIVERED").astype(int),  # 1 if delivered
+        cold_vials=np.where(sales["requires_cold_chain"], sales["vials_qty"], 0),  # vials needing cold chain
+    )
+    summary = work.groupby("territory", as_index=False).agg(
+        total_valid_orders=("order_id", "count"),  # number of orders
+        delivered_orders=("is_delivered", "sum"),  # orders with status DELIVERED
+        total_vials_sold=("vials_qty", "sum"),  # all vials
+        cold_chain_vials=("cold_vials", "sum"),  # vials requiring cold chain
+        total_net_revenue=("final_net_revenue", "sum"),  # revenue
+    )
+    summary["total_net_revenue"] = summary["total_net_revenue"].round(2)  # 2 decimal places
+    # average revenue per order = total revenue / number of orders
+    summary["avg_order_revenue"] = (
+        summary["total_net_revenue"] / summary["total_valid_orders"]
+    ).round(2)
+    logging.info("Territory summary rows: %d", len(summary))
+    return summary[SUMMARY_COLUMNS]
+
+
+# =====================================================================
+# PART E : Idempotent persistence. In ONE transaction it empties the three
+#          target tables and reloads them, so a re-run always gives the same
+#          result. If anything fails, nothing is changed.
+# =====================================================================
+def persist_results(
+    engine: Engine,
+    sales: pd.DataFrame,
+    quarantine: pd.DataFrame,
+    summary: pd.DataFrame,
+) -> None:
+    """Truncate and reload the three target tables."""
+    with engine.begin() as conn:  # transaction: commit on success, rollback on error
+        # Step 1: remove all existing rows (RESTART IDENTITY restarts quarantine_id at 1)
+        conn.execute(
+            text(
+                "TRUNCATE TABLE wrangled_specialty_sales, quarantine_rejected_orders, "
+                "territory_performance_summary RESTART IDENTITY"
+            )
+        )
+        # Step 2: append the new DataFrames into their tables
+        sales.to_sql(name="wrangled_specialty_sales", con=conn, if_exists="append", index=False)
+        quarantine.to_sql(name="quarantine_rejected_orders", con=conn, if_exists="append", index=False)
+        summary.to_sql(name="territory_performance_summary", con=conn, if_exists="append", index=False)
+    # Log how many records went into each table
+    logging.info("Loaded %d record(s) into wrangled_specialty_sales", len(sales))
+    logging.info("Loaded %d record(s) into quarantine_rejected_orders", len(quarantine))
+    logging.info("Loaded %d record(s) into territory_performance_summary", len(summary))
+
+
+# =====================================================================
+# PIPELINE : Runs Part A (schema) to Part E in order, using an engine
+#            that is already connected
 # =====================================================================
 def run_pipeline(engine: Engine, config: configparser.ConfigParser) -> None:
-    """Run the pipeline from schema creation to the resolved rebate."""
+    """Run the full wrangling pipeline."""
     rules = load_business_rules(config)  # business thresholds as numbers
 
     # PART A : make sure the three target tables exist
@@ -401,10 +508,20 @@ def run_pipeline(engine: Engine, config: configparser.ConfigParser) -> None:
     valid, quarantine = quarantine_invalid_orders(erp, pricing)
     logging.info("step_5: Quarantine gate completed successfully.")
 
-    # PART C : joins, effective status, dates and rebate (field override logic)
-    logging.info("step_6: Field override logic started")
-    transform_orders(valid, pricing, adjustments, rules)
-    logging.info("step_6: Field override logic completed successfully.")
+    # PART C : enrichment and business rules
+    logging.info("step_6: Enrichment and business rules started")
+    sales = transform_orders(valid, pricing, adjustments, rules)
+    logging.info("step_6: Enrichment and business rules completed successfully.")
+
+    # PART D : territory rollup
+    logging.info("step_7: Territory rollup started")
+    summary = build_territory_summary(sales)
+    logging.info("step_7: Territory rollup completed successfully.")
+
+    # PART E : idempotent load into PostgreSQL
+    logging.info("step_8: Loading results into PostgreSQL started")
+    persist_results(engine, sales, quarantine, summary)
+    logging.info("step_8: Loading results completed successfully.")
 
 
 # =====================================================================
